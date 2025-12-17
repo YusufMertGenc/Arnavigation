@@ -8,5 +8,6 @@ data class Waypoint(
     // AR tarafı için
     val arOffset: Vector3, // origin'e göre (x,z)
 
-    val neighbors: List<String> // graph için
+    val neighbors: List<String>,
+    val radiusMeters: Double = 2.0
 )

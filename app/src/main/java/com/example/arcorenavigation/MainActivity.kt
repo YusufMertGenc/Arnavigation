@@ -1,6 +1,7 @@
 package com.example.arcorenavigation
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.widget.TextView
@@ -8,24 +9,25 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
-
+import com.example.arcorenavigation.ar.ArDistanceCalculator
+import com.example.arcorenavigation.ar.ArWaypoint
+import com.example.arcorenavigation.data.CampusWaypoints
+import com.example.arcorenavigation.domain.Route
+import com.example.arcorenavigation.location.GpsLocationProvider
+import com.example.arcorenavigation.location.LocationData
+import com.example.arcorenavigation.location.LocationEvaluator
+import com.example.arcorenavigation.navigation.NavigationSession
 import com.google.ar.sceneform.AnchorNode
 import com.google.ar.sceneform.Node
 import com.google.ar.sceneform.math.Vector3
 import com.google.ar.sceneform.rendering.ModelRenderable
 import com.google.ar.sceneform.ux.ArFragment
 
-import com.example.arcorenavigation.ar.*
-import com.example.arcorenavigation.navigation.WaypointNavigator
-import com.example.arcorenavigation.data.CampusWaypoints
-import com.example.arcorenavigation.location.GpsLocationProvider
-
 class MainActivity : AppCompatActivity() {
 
     private lateinit var arFragment: ArFragment
     private lateinit var arrowNode: Node
     private lateinit var anchorNode: AnchorNode
-    private lateinit var navigator: WaypointNavigator
 
     private lateinit var targetLabelText: TextView
     private lateinit var distanceText: TextView
@@ -33,6 +35,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var gps: GpsLocationProvider
 
     private var arrowPlaced = false
+    private var navReady = false
+
+    // GPS Session + Evaluator
+    private lateinit var navigationSession: NavigationSession
+    private lateinit var locationEvaluator: LocationEvaluator
+
+    // AR waypoint list (world positions)
+    private var arWaypoints: List<ArWaypoint> = emptyList()
+    private var currentArIndex: Int = 0
 
     private val REQ_CAMERA = 1001
     private val REQ_LOCATION = 2001
@@ -55,6 +66,11 @@ class MainActivity : AppCompatActivity() {
         loadArrowModel()
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        gps.stopLocationUpdates()
+    }
+
     /* ------------------------------------------------------ */
     /* PERMISSIONS                                            */
     /* ------------------------------------------------------ */
@@ -72,23 +88,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hasLocationPermission(): Boolean {
-        val fine = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_FINE_LOCATION
-        )
-        val coarse = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_COARSE_LOCATION
-        )
-        return fine == PackageManager.PERMISSION_GRANTED ||
-                coarse == PackageManager.PERMISSION_GRANTED
+        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+        return fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED
     }
 
     private fun requestLocationPermission() {
         ActivityCompat.requestPermissions(
             this,
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            ),
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
             REQ_LOCATION
         )
     }
@@ -116,74 +124,130 @@ class MainActivity : AppCompatActivity() {
     /* MAIN AR + GPS FLOW                                     */
     /* ------------------------------------------------------ */
 
+    @SuppressLint("MissingPermission")
     private fun startArrowFlow() {
         arFragment.arSceneView.scene.addOnUpdateListener {
 
-            if (arrowPlaced) {
-                updateArrow()
-                return@addOnUpdateListener
+            // 1) AR anchor kurulumunu bir kere yap
+            if (!arrowPlaced) {
+                val frame = arFragment.arSceneView.arFrame ?: return@addOnUpdateListener
+                val camera = frame.camera
+                if (camera.trackingState != com.google.ar.core.TrackingState.TRACKING) return@addOnUpdateListener
+
+                val anchorPose = camera.pose.compose(
+                    com.google.ar.core.Pose.makeTranslation(0f, 0f, -1.5f)
+                )
+                val anchor = arFragment.arSceneView.session!!.createAnchor(anchorPose)
+
+                anchorNode = AnchorNode(anchor)
+                anchorNode.setParent(arFragment.arSceneView.scene)
+
+                arrowNode.setParent(anchorNode)
+                arrowNode.localPosition = Vector3.zero()
+
+                arrowPlaced = true
+                targetLabelText.text = "AR ready ✓"
             }
 
-            val frame = arFragment.arSceneView.arFrame ?: return@addOnUpdateListener
-            val camera = frame.camera
-
-            if (camera.trackingState != com.google.ar.core.TrackingState.TRACKING) return@addOnUpdateListener
-
-            // Anchor = AR origin
-            val anchorPose = camera.pose.compose(
-                com.google.ar.core.Pose.makeTranslation(0f, 0f, -1.5f)
-            )
-            val anchor = arFragment.arSceneView.session!!.createAnchor(anchorPose)
-
-            anchorNode = AnchorNode(anchor)
-            anchorNode.setParent(arFragment.arSceneView.scene)
-
-            arrowNode.setParent(anchorNode)
-            arrowNode.localPosition = Vector3.zero()
-
-            arrowPlaced = true
-
-            // ---- GPS → NEAREST WAYPOINT ----
-            if (!gps.hasPermission()) {
-                buildNavigator("BUS")
-                return@addOnUpdateListener
-            }
-
-            gps.getCurrentLocation(
-                onSuccess = { lat, lon ->
-                    val nearest = CampusWaypoints.nearestTo(lat, lon)
-                    runOnUiThread {
-                        buildNavigator(nearest.id)
-                    }
-                },
-                onError = {
-                    runOnUiThread {
-                        buildNavigator("BUS")
-                    }
+            // 2) Navigation hazır değilse GPS ile başlat
+            if (!navReady) {
+                if (!gps.hasPermission() || !hasLocationPermission()) {
+                    // izin yoksa BUS'tan başlat (fallback)
+                    setupNavigation(originId = "BUS")
+                    navReady = true
+                    return@addOnUpdateListener
                 }
-            )
+
+                gps.getCurrentLocation(
+                    onSuccess = { lat, lon ->
+                        val nearest = CampusWaypoints.nearestTo(lat, lon)
+                        runOnUiThread {
+                            setupNavigation(originId = nearest.id)
+                            navReady = true
+                            startGpsLoop()
+                        }
+                    },
+                    onError = {
+                        runOnUiThread {
+                            setupNavigation(originId = "BUS")
+                            navReady = true
+                            startGpsLoop()
+                        }
+                    }
+                )
+                return@addOnUpdateListener
+            }
+
+            // 3) Her frame AR oku güncelle
+            updateArrow()
         }
     }
 
-    /* ------------------------------------------------------ */
-    /* BUILD WAYPOINTS FROM DATASET                            */
-    /* ------------------------------------------------------ */
+    private fun setupNavigation(originId: String) {
+        // Route = dataset (şimdilik BUS->... linear chain gibi kullanıyorsun)
+        val route = Route(
+            id = "CAMPUS_ROUTE",
+            startWaypointId = originId,
+            waypoints = CampusWaypoints.all.associateBy { it.id }
+        )
 
-    private fun buildNavigator(originId: String) {
 
+
+        navigationSession = NavigationSession(route)
+        navigationSession.start()
+        locationEvaluator = LocationEvaluator(
+            navigationSession
+        ) {
+            gps.stopLocationUpdates()
+        }
+
+
+        // AR world waypoint list (origin AR anchor'a göre konumla)
         val originWorld = anchorNode.worldPosition
+        val originWp = CampusWaypoints.byId(originId)
+        val originOffset = originWp.arOffset
 
-        val arWaypoints = CampusWaypoints.all.map { wp ->
+        // originId'den itibaren zinciri alalım (linear için pratik)
+        val ordered = CampusWaypoints.all.dropWhile { it.id != originId }
+
+        arWaypoints = ordered.map { wp ->
             ArWaypoint(
-                position = Vector3.add(originWorld, wp.arOffset),
-                radiusMeters = 2.0f,
+                position = Vector3(
+                    originWorld.x + (wp.arOffset.x - originOffset.x),
+                    originWorld.y,
+                    originWorld.z + (wp.arOffset.z - originOffset.z)
+                ),
+                radiusMeters = 2.0f, // AR'daki “yakın say” eşiği
                 label = wp.id
             )
         }
 
-        navigator = WaypointNavigator(arWaypoints)
+        currentArIndex = 0
 
         targetLabelText.text = "Start: $originId"
+        distanceText.text = ""
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startGpsLoop() {
+        if (!gps.hasPermission() || !hasLocationPermission()) return
+
+        gps.startLocationUpdates(
+            onUpdate = { lat, lon ->
+                // GPS ile “geçti mi?” kontrol et
+                locationEvaluator.evaluate(LocationData(lat, lon))
+
+                // Session değiştiyse AR index’i güncelle
+                val currentId = navigationSession.currentWaypoint?.id
+                if (currentId != null) {
+                    val idx = arWaypoints.indexOfFirst { it.label == currentId }
+                    if (idx >= 0) currentArIndex = idx
+                }
+            },
+            onError = {
+                // GPS hata olsa bile AR test devam etsin
+            }
+        )
     }
 
     /* ------------------------------------------------------ */
@@ -191,38 +255,40 @@ class MainActivity : AppCompatActivity() {
     /* ------------------------------------------------------ */
 
     private fun updateArrow() {
+        if (arWaypoints.isEmpty()) return
+        if (currentArIndex >= arWaypoints.size) return
 
         val cameraPosition = arFragment.arSceneView.scene.camera.worldPosition
 
-        val current = navigator.currentWaypoint() ?: return
-        val next = navigator.nextWaypoint()
+        val current = arWaypoints[currentArIndex]
+        val next = arWaypoints.getOrNull(currentArIndex + 1)
 
-        // Marker = active waypoint
+        // Marker = aktif waypoint üstünde kalsın
         arrowNode.worldPosition = Vector3(
             current.position.x,
             anchorNode.worldPosition.y,
             current.position.z
         )
 
-        // Look next waypoint
+        // Yön = bir sonraki waypoint'e bak
         if (next != null) {
             val dir = Vector3.subtract(next.position, arrowNode.worldPosition)
             dir.y = 0f
             arrowNode.setLookDirection(dir)
         }
 
-        // Distance HUD
+        // HUD = kameradan aktif waypoint'e mesafe
         val distance = ArDistanceCalculator.distance(cameraPosition, current.position)
         targetLabelText.text = current.label
         distanceText.text = String.format("%.2f m", distance)
 
-        // Waypoint transition
-        val reached = navigator.update(cameraPosition)
-        if (reached) {
-            android.util.Log.d("NAV", "Reached ${current.label}")
+        // AR tarafında da “yaklaştın mı” diye ilerlet (GPS gelmezse bile demo yürüsün)
+        if (distance <= current.radiusMeters) {
+            currentArIndex++
         }
 
-        if (navigator.isFinished()) {
+        // Bitti
+        if (currentArIndex >= arWaypoints.size) {
             targetLabelText.text = "Hedefe ulaşıldı"
             distanceText.text = "✓"
             arrowNode.localScale = Vector3(0.35f, 0.35f, 0.35f)

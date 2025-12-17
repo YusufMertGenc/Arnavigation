@@ -19,7 +19,7 @@ class NavigationSession(
     }
 
     fun arriveAtCurrentWaypoint() {
-        val nextId = currentWaypoint?.nextIds?.firstOrNull()
+        val nextId = currentWaypoint?.neighbors?.firstOrNull()
         currentWaypoint = nextId?.let { route.waypoints[it] }
 
         currentState = if (currentWaypoint == null) {
